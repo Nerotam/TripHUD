@@ -1,18 +1,24 @@
 import SwiftUI
 
 struct AboutView: View {
+    var versionText: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "版本 \(v) (Build \(b))"
+    }
+
     var body: some View {
         VStack(spacing: 20) {
             // 应用图标（如果你有的话）
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .frame(width: 80, height: 80)
-            
+
             VStack(spacing: 5) {
-                Text("TripHUD") // [cite: 1]
+                Text("TripHUD")
                     .font(.title)
                     .bold()
-                Text("版本 1.0 (Build 1)") // 这里对应你之前在 Xcode 里改的数字
+                Text(versionText)
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
