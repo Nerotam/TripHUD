@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+*.swp
+
+# Xcode build artifacts
+build/
+DerivedData/
+*.xcuserstate
+*.xcuserdatad/
+xcuserdata/
+
+# Xcode 偶尔生成的临时
+*.moved-aside
+*.xccheckout
+*.xcscmblueprint
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# CocoaPods / Carthage（你目前没用，预留）
+Pods/
+Carthage/Build/
+
+# 巨型样本数据（避免误传到仓库）
+TripHUD/Trip_*.json
+
+# 个人备忘/草稿
+*.draft.md
+NOTES.local.md
