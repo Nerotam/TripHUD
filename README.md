@@ -2,10 +2,6 @@
 
 > 行车数据可视化 HUD · 将 Trip_*.json 行程数据渲染为带透明通道的 HUD 视频，可直接叠加到原始行车视频上。
 
-<p align="center">
-  <img src="docs/screenshots/main.png" width="720" alt="TripHUD 主界面" />
-</p>
-
 ---
 
 ## 它做什么
