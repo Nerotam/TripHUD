@@ -26,9 +26,6 @@ struct ChartsView: View {
     let selectedTime: Double?
     let onScrub: (Double) -> Void
 
-    // 缓存：仅在 frames 变化时重算
-    @State private var sampled: [TripFrame] = []
-
     var totalDuration: Double {
         // The JSON trajectory is the source of truth.  Using the rounded metadata
         // minutes (or the final generated frame) can make the chart appear to end
@@ -53,12 +50,29 @@ struct ChartsView: View {
         return values
     }
 
+    var sampledFrames: [TripFrame] {
+        Self.downsample(frames)
+    }
+
+    /// 图表始终从当前文件的数据确定性抽样，避免更换 JSON 时沿用上一份文件的
+    /// `@State` 缓存。末帧单独补入，保证长行程的尾部一定显示。
+    static func downsample(_ frames: [TripFrame], limit: Int = 800) -> [TripFrame] {
+        guard !frames.isEmpty, limit > 0 else { return [] }
+        let step = max(1, (frames.count + limit - 1) / limit)
+        var result = stride(from: 0, to: frames.count, by: step).map { frames[$0] }
+        if let finalFrame = frames.last,
+           result.last?.relativeTime != finalFrame.relativeTime {
+            result.append(finalFrame)
+        }
+        return result
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
                 chartSection(title: "SPEED", unit: "km/h") {
                     Chart {
-                        ForEach(sampled) { f in
+                        ForEach(sampledFrames) { f in
                             LineMark(x: .value("时间", f.relativeTime),
                                      y: .value("速度", f.speed))
                                 .foregroundStyle(Theme.accent)
@@ -70,7 +84,7 @@ struct ChartsView: View {
                 }
                 chartSection(title: "ACCELERATION", unit: "m/s²") {
                     Chart {
-                        ForEach(sampled.filter { abs($0.accel) <= 10 }) { f in
+                        ForEach(sampledFrames.filter { abs($0.accel) <= 10 }) { f in
                             LineMark(x: .value("时间", f.relativeTime),
                                      y: .value("加速度", f.accel))
                                 .foregroundStyle(f.accel >= 0 ? Theme.accent : Theme.danger)
@@ -85,7 +99,7 @@ struct ChartsView: View {
                 }
                 chartSection(title: "G-FORCE", unit: "g") {
                     Chart {
-                        ForEach(sampled.filter { $0.gForce > 0 && $0.gForce < 3 }) { f in
+                        ForEach(sampledFrames.filter { $0.gForce > 0 && $0.gForce < 3 }) { f in
                             LineMark(x: .value("时间", f.relativeTime),
                                      y: .value("G值", f.gForce))
                                 .foregroundStyle(Theme.warn)
@@ -101,13 +115,6 @@ struct ChartsView: View {
             }
         }
         .background(Color.black)
-        .onAppear { resample() }
-        .onChange(of: frames.count) { _ in resample() }
-    }
-
-    func resample() {
-        let step = max(1, frames.count / 800)
-        sampled = stride(from: 0, to: frames.count, by: step).map { frames[$0] }
     }
 
     @ChartContentBuilder

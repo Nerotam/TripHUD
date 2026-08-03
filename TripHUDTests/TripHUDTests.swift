@@ -175,6 +175,21 @@ struct TripHUDTests {
         #expect(chart.axisTimeLabel(4_229.5) == "70:30")
     }
 
+    @Test @MainActor func longTripChartSamplingAlwaysIncludesTail() {
+        let frames = (0...6_005).map { second in
+            TripFrame(relativeTime: Double(second), speed: Double(second % 60),
+                      accel: 0, gForce: 0.1, lateralG: 0.1,
+                      longitudinalG: 0)
+        }
+
+        let sampled = ChartsView.downsample(frames)
+
+        #expect(sampled.count <= 802)
+        #expect(sampled.first?.relativeTime == 0)
+        #expect(sampled.last?.relativeTime == 6_005)
+        #expect(sampled.contains { $0.relativeTime > 5_400 })
+    }
+
     @Test func exportedGMeterRingsRemainVisible() {
         var style = HUDStyle.default
         style.speedo.show = false
