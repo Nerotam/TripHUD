@@ -3,18 +3,63 @@ import CoreGraphics
 import AppKit
 import AVFoundation
 
+enum HUDVideoCodec: CaseIterable, Sendable {
+    case hevcWithAlpha
+    case proRes4444
+
+    var avCodecType: AVVideoCodecType {
+        switch self {
+        case .hevcWithAlpha: return .hevcWithAlpha
+        case .proRes4444: return .proRes4444
+        }
+    }
+}
+
 class HUDRenderer {
+
+    private final class TextRun: NSObject {
+        let line: CTLine
+        let bounds: CGRect
+
+        init(_ attributedString: NSAttributedString) {
+            line = CTLineCreateWithAttributedString(attributedString)
+            bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+        }
+    }
 
     let fps: Int
     let width: Int
     let height: Int
     let style: HUDStyle
-    private var isCancelled = false
+    let codec: HUDVideoCodec
+    private let cancellationLock = NSLock()
+    private var cancellationRequested = false
 
     private static let rgbSpace = CGColorSpaceCreateDeviceRGB()
     private static let bitmapInfo = CGBitmapInfo(rawValue:
         CGImageAlphaInfo.premultipliedFirst.rawValue |
         CGBitmapInfo.byteOrder32Little.rawValue)
+
+    private let speedNumberFont: NSFont
+    private let speedUnitRun: TextRun
+    private let speedGradient: CGGradient?
+    private let speedArcPath: CGPath
+    private let accelValueFont: NSFont
+    private let accelLabelRuns: [String: TextRun]
+    private let gLabelFont: NSFont
+    private let timerFont: NSFont
+    private let graphLabelRuns: [TextRun]
+    private let gMeterValueFont: NSFont
+    private let gMeterDotGradient: CGGradient?
+    private let gMeterComfortGradient: CGGradient?
+
+    // NSCache 本身线程安全；限制条目数，避免长行程不断积累文本对象。
+    private let speedNumberRuns = NSCache<NSString, TextRun>()
+    private let lateralValueRuns = NSCache<NSString, TextRun>()
+    private let longitudinalValueRuns = NSCache<NSString, TextRun>()
+    private let gLabelRuns = NSCache<NSString, TextRun>()
+    private let timerRuns = NSCache<NSString, TextRun>()
+    private let gMeterValueRuns = NSCache<NSString, TextRun>()
 
     /// frames 按 relativeTime 严格递增：二分定位 ≥ time 的第一个下标
     static func lowerBound(_ frames: [TripFrame], time: Double) -> Int {
@@ -26,18 +71,138 @@ class HUDRenderer {
         return lo
     }
 
-    init(width: Int = 1920, height: Int = 1080, fps: Int = 30, style: HUDStyle = .default) {
+    init(width: Int = 1920, height: Int = 1080, fps: Int = 30,
+         style: HUDStyle = .default,
+         codec: HUDVideoCodec = .hevcWithAlpha) {
         self.width = width
         self.height = height
         self.fps = fps
         self.style = style
+        self.codec = codec
+
+        let gMeterRadius = Double(height) * 0.15 * style.gMeter.scale
+        gMeterValueFont = NSFont.monospacedDigitSystemFont(
+            ofSize: CGFloat(gMeterRadius * 0.27 * style.gMeter.valueSize),
+            weight: .bold)
+        func glowGradient(_ color: NSColor) -> CGGradient? {
+            CGGradient(
+                colorsSpace: Self.rgbSpace,
+                colors: [
+                    color.withAlphaComponent(0.38).cgColor,
+                    color.withAlphaComponent(0.10).cgColor,
+                    color.withAlphaComponent(0).cgColor
+                ] as CFArray,
+                locations: [0, 0.48, 1])
+        }
+        gMeterDotGradient = glowGradient(style.gMeter.dotColor)
+        gMeterComfortGradient = glowGradient(style.gMeter.comfortZoneColor)
+
+        let speedRadius = Double(height) * 0.18 * style.speedo.scale
+        let speedR = speedRadius * 0.78
+        speedNumberFont = NSFont.monospacedDigitSystemFont(
+            ofSize: CGFloat(speedR * 0.7), weight: .bold)
+        let unitFont = NSFont.monospacedSystemFont(
+            ofSize: CGFloat(speedR * 0.16), weight: .semibold)
+        speedUnitRun = TextRun(NSMutableAttributedString(
+            string: "KM/H",
+            attributes: [
+                .font: unitFont,
+                .foregroundColor: style.speedo.unitColor.withAlphaComponent(0.65),
+                .kern: CGFloat(speedR * 0.025)
+            ]))
+        speedGradient = CGGradient(
+            colorsSpace: Self.rgbSpace,
+            colors: [
+                style.speedo.arcColor.withAlphaComponent(0.35).cgColor,
+                style.speedo.arcColor.withAlphaComponent(0.85).cgColor,
+                style.speedo.arcColor.cgColor
+            ] as CFArray,
+            locations: [0.0, 0.55, 1.0])
+        let speedCenter = CGPoint(
+            x: style.speedo.positionX * Double(width),
+            y: (1.0 - style.speedo.positionY) * Double(height))
+        let arc = CGMutablePath()
+        arc.addArc(center: speedCenter, radius: CGFloat(speedR),
+                   startAngle: .pi * 1.25, endAngle: -.pi * 0.25,
+                   clockwise: true)
+        speedArcPath = arc
+
+        let barHeight = Double(height) * 0.022 * style.accelBar.scale
+        let fixedAccelLabelFont = NSFont.monospacedSystemFont(
+            ofSize: CGFloat(barHeight * 0.75), weight: .semibold)
+        accelValueFont = NSFont.monospacedDigitSystemFont(
+            ofSize: CGFloat(barHeight * 0.75), weight: .semibold)
+        let labelColor = NSColor.white.withAlphaComponent(0.85)
+        accelLabelRuns = Dictionary(uniqueKeysWithValues: ["刹", "加", "左", "右"].map {
+            ($0, TextRun(NSAttributedString(
+                string: $0,
+                attributes: [.font: fixedAccelLabelFont, .foregroundColor: labelColor])))
+        })
+
+        gLabelFont = NSFont.monospacedDigitSystemFont(
+            ofSize: CGFloat(Double(height) * 0.065 * style.gLabel.fontSize),
+            weight: .bold)
+        timerFont = NSFont.monospacedDigitSystemFont(
+            ofSize: CGFloat(Double(height) * 0.04 * style.timer.fontSize),
+            weight: .semibold)
+        let graphHeight = style.accelGraph.height * Double(height)
+        let graphFont = NSFont.systemFont(
+            ofSize: CGFloat(graphHeight * 0.13), weight: .medium)
+        graphLabelRuns = [
+            TextRun(NSAttributedString(
+                string: "横向G",
+                attributes: [
+                    .font: graphFont,
+                    .foregroundColor: style.accelGraph.lateralColor.withAlphaComponent(0.85)
+                ])),
+            TextRun(NSAttributedString(
+                string: "纵向G",
+                attributes: [
+                    .font: graphFont,
+                    .foregroundColor: style.accelGraph.longitudinalColor.withAlphaComponent(0.85)
+                ]))
+        ]
+
+        speedNumberRuns.countLimit = 256
+        lateralValueRuns.countLimit = 512
+        longitudinalValueRuns.countLimit = 512
+        gLabelRuns.countLimit = 512
+        timerRuns.countLimit = 180
+        gMeterValueRuns.countLimit = 512
     }
 
-    func cancel() { isCancelled = true }
+    private func cachedText(_ string: String, font: NSFont, color: NSColor,
+                            cache: NSCache<NSString, TextRun>) -> TextRun {
+        let key = string as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let run = TextRun(NSAttributedString(
+            string: string, attributes: [.font: font, .foregroundColor: color]))
+        cache.setObject(run, forKey: key)
+        return run
+    }
+
+    func cancel() {
+        cancellationLock.lock()
+        cancellationRequested = true
+        cancellationLock.unlock()
+    }
+
+    private func resetCancellation() {
+        cancellationLock.lock()
+        cancellationRequested = false
+        cancellationLock.unlock()
+    }
+
+    private func shouldCancel() -> Bool {
+        cancellationLock.lock()
+        defer { cancellationLock.unlock() }
+        return cancellationRequested
+    }
 
     // MARK: - 主渲染入口
 
-    func renderFrame(frame: TripFrame, allFrames: [TripFrame] = []) -> CGImage? {
+    func renderFrame(frame: TripFrame, allFrames: [TripFrame] = [],
+                     recordingStartSeconds: Double? = nil) -> CGImage? {
         guard let ctx = CGContext(
             data: nil, width: width, height: height,
             bitsPerComponent: 8, bytesPerRow: width * 4,
@@ -45,6 +210,40 @@ class HUDRenderer {
             bitmapInfo: Self.bitmapInfo.rawValue
         ) else { return nil }
 
+        drawHUD(ctx: ctx, frame: frame, allFrames: allFrames,
+                recordingStartSeconds: recordingStartSeconds)
+        return ctx.makeImage()
+    }
+
+    /// 直接绘制到编码器提供的 PixelBuffer，避免创建 CGImage 后再整帧复制。
+    private func renderFrame(frame: TripFrame, allFrames: [TripFrame],
+                             recordingStartSeconds: Double?,
+                             into pixelBuffer: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferGetWidth(pixelBuffer) == width,
+              CVPixelBufferGetHeight(pixelBuffer) == height,
+              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else {
+            return false
+        }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer),
+              let ctx = CGContext(
+                data: baseAddress, width: width, height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                space: Self.rgbSpace,
+                bitmapInfo: Self.bitmapInfo.rawValue
+              ) else { return false }
+
+        drawHUD(ctx: ctx, frame: frame, allFrames: allFrames,
+                recordingStartSeconds: recordingStartSeconds)
+        return true
+    }
+
+    private func drawHUD(ctx: CGContext, frame: TripFrame,
+                         allFrames: [TripFrame],
+                         recordingStartSeconds: Double?) {
         ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
 
         if style.gMeter.show {
@@ -77,7 +276,8 @@ class HUDRenderer {
         if style.timer.show {
             let cx = style.timer.positionX * Double(width)
             let cy = (1.0 - style.timer.positionY) * Double(height)
-            drawTimer(ctx: ctx, frame: frame, cx: cx, cy: cy, st: style.timer)
+            drawTimer(ctx: ctx, frame: frame, recordingStartSeconds: recordingStartSeconds,
+                      cx: cx, cy: cy, st: style.timer)
         }
         if style.accelGraph.show && !allFrames.isEmpty {
             let st = style.accelGraph
@@ -89,10 +289,9 @@ class HUDRenderer {
                            h: st.height * Double(height), st: st)
         }
 
-        return ctx.makeImage()
     }
 
-    // MARK: - G 雷达盘（瞄准镜风格：外环 + 舒适区 + 十字刻度 + 光点）
+    // MARK: - G 雷达盘（同心圆 + 发光光点）
 
     private func drawGMeter(ctx: CGContext, frame: TripFrame,
                              cx: Double, cy: Double, radius: Double,
@@ -103,106 +302,66 @@ class HUDRenderer {
                                        width: radius*2, height: radius*2))
         }
 
+        let innerLineWidth = max(1.25, radius * 0.012)
+
+        // 完整十字坐标线
+        ctx.setStrokeColor(st.ringColor.withAlphaComponent(st.ringAlpha * 0.55).cgColor)
+        ctx.setLineWidth(innerLineWidth)
+        ctx.move(to: CGPoint(x: cx-radius, y: cy))
+        ctx.addLine(to: CGPoint(x: cx+radius, y: cy))
+        ctx.move(to: CGPoint(x: cx, y: cy-radius))
+        ctx.addLine(to: CGPoint(x: cx, y: cy+radius))
+        ctx.strokePath()
+
+        // 外环最亮，两层内环逐级变淡
+        let rings: [(Double, Double, Double)] = [
+            (1.0, 1.0, 1.65),
+            (2.0 / 3.0, 0.60, 1.0),
+            (1.0 / 3.0, 0.42, 1.0)
+        ]
+        for (ratio, alpha, widthScale) in rings {
+            let r = radius * ratio
+            ctx.setStrokeColor(st.ringColor.withAlphaComponent(st.ringAlpha * alpha).cgColor)
+            ctx.setLineWidth(innerLineWidth * widthScale)
+            ctx.strokeEllipse(in: CGRect(x: cx-r, y: cy-r, width: r*2, height: r*2))
+        }
+
+        // G 光点：绿色柔光 + 绿色边缘 + 白色核心
+        let lateral = max(-st.maxG, min(st.maxG, frame.lateralG))
+        let longitudinal = max(-st.maxG, min(st.maxG, frame.longitudinalG))
+        let dotX = cx + (lateral / st.maxG) * radius * 0.92
+        let dotY = cy - (longitudinal / st.maxG) * radius * 0.92
         let inComfort = st.showComfortZone && frame.gForce <= st.comfortZoneG
-
-        // 1. 舒适区（半透明填充）
-        if st.showComfortZone {
-            let cr = radius * (st.comfortZoneG / st.maxG)
-            ctx.setFillColor(st.comfortZoneColor.withAlphaComponent(
-                inComfort ? st.comfortZoneAlpha : st.comfortZoneAlpha * 0.3).cgColor)
-            ctx.fillEllipse(in: CGRect(x: cx-cr, y: cy-cr, width: cr*2, height: cr*2))
-            ctx.setStrokeColor(st.comfortZoneColor.withAlphaComponent(
-                inComfort ? 0.55 : 0.2).cgColor)
-            ctx.setLineWidth(1)
-            ctx.strokeEllipse(in: CGRect(x: cx-cr, y: cy-cr, width: cr*2, height: cr*2))
+        let dotColor = inComfort ? st.comfortZoneColor : st.dotColor
+        let dotRadius = radius * 0.09 * st.dotSize
+        let haloRadius = dotRadius * 1.9
+        let glowGradient = inComfort ? gMeterComfortGradient : gMeterDotGradient
+        if let gradient = glowGradient {
+            ctx.drawRadialGradient(
+                gradient,
+                startCenter: CGPoint(x: dotX, y: dotY), startRadius: 0,
+                endCenter: CGPoint(x: dotX, y: dotY), endRadius: haloRadius,
+                options: [])
         }
+        ctx.setFillColor(dotColor.cgColor)
+        ctx.fillEllipse(in: CGRect(x: dotX-dotRadius, y: dotY-dotRadius,
+                                   width: dotRadius*2, height: dotRadius*2))
+        let coreRadius = dotRadius * 0.68
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fillEllipse(in: CGRect(x: dotX-coreRadius, y: dotY-coreRadius,
+                                   width: coreRadius*2, height: coreRadius*2))
 
-        // 2. 外环（单条主环）
-        ctx.setStrokeColor(st.ringColor.withAlphaComponent(st.ringAlpha).cgColor)
-        ctx.setLineWidth(1.5)
-        ctx.strokeEllipse(in: CGRect(x: cx-radius, y: cy-radius,
-                                     width: radius*2, height: radius*2))
-
-        // 3. 4 方向边缘短刻度（去掉穿过中心的十字，给针让位）
-        ctx.setStrokeColor(st.ringColor.withAlphaComponent(st.ringAlpha * 0.85).cgColor)
-        ctx.setLineWidth(2)
-        let tickInset = radius * 0.88
-        let tickOuter = radius * 1.0
-        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            ctx.move(to: CGPoint(x: cx + dx * tickInset, y: cy + dy * tickInset))
-            ctx.addLine(to: CGPoint(x: cx + dx * tickOuter, y: cy + dy * tickOuter))
-            ctx.strokePath()
+        if st.showValue {
+            let run = cachedText(String(format: "%.2f g", frame.gForce),
+                                 font: gMeterValueFont,
+                                 color: st.valueColor,
+                                 cache: gMeterValueRuns)
+            let labelY = cy - radius * 1.68
+            ctx.saveGState(); ctx.textMatrix = .identity
+            ctx.translateBy(x: CGFloat(cx) - run.bounds.width/2,
+                            y: CGFloat(labelY) - run.bounds.height/2)
+            CTLineDraw(run.line, ctx); ctx.restoreGState()
         }
-        // 对角线半G参考短刻度
-        ctx.setStrokeColor(st.ringColor.withAlphaComponent(st.ringAlpha * 0.35).cgColor)
-        ctx.setLineWidth(1)
-        let diagR = 0.7071
-        for (dx, dy) in [(diagR, diagR), (-diagR, diagR), (diagR, -diagR), (-diagR, -diagR)] {
-            ctx.move(to: CGPoint(x: cx + dx * radius * 0.92, y: cy + dy * radius * 0.92))
-            ctx.addLine(to: CGPoint(x: cx + dx * radius * 1.0, y: cy + dy * radius * 1.0))
-            ctx.strokePath()
-        }
-
-        // 4. G 向量指针（needle）
-        let clampLat = max(-st.maxG, min(st.maxG, frame.lateralG))
-        let clampLon = max(-st.maxG, min(st.maxG, frame.longitudinalG))
-        let tipX = cx + (clampLat / st.maxG) * radius * 0.92
-        let tipY = cy - (clampLon / st.maxG) * radius * 0.92
-        let needleColor = inComfort ? st.comfortZoneColor : st.dotColor
-        let needleWidth = radius * 0.035 * st.dotSize
-
-        let dx = tipX - cx, dy = tipY - cy
-        let length = sqrt(dx*dx + dy*dy)
-
-        // 针身柔晕（更宽更淡）
-        ctx.saveGState()
-        ctx.setLineCap(.round)
-        ctx.setStrokeColor(needleColor.withAlphaComponent(0.2).cgColor)
-        ctx.setLineWidth(needleWidth * 2.8)
-        ctx.move(to: CGPoint(x: cx, y: cy))
-        ctx.addLine(to: CGPoint(x: tipX, y: tipY))
-        ctx.strokePath()
-
-        // 针身实线
-        ctx.setStrokeColor(needleColor.cgColor)
-        ctx.setLineWidth(needleWidth)
-        ctx.move(to: CGPoint(x: cx, y: cy))
-        ctx.addLine(to: CGPoint(x: tipX, y: tipY))
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        // 箭头（仅在 G 足够大时画）
-        if length > radius * 0.08 {
-            let ux = dx / length, uy = dy / length
-            let px = -uy, py = ux
-            let tipSize = radius * 0.085 * st.dotSize
-            let halfW = tipSize * 0.55
-            let baseX = tipX - ux * tipSize
-            let baseY = tipY - uy * tipSize
-            let arrow = CGMutablePath()
-            arrow.move(to: CGPoint(x: tipX, y: tipY))
-            arrow.addLine(to: CGPoint(x: baseX + px * halfW, y: baseY + py * halfW))
-            arrow.addLine(to: CGPoint(x: baseX - px * halfW, y: baseY - py * halfW))
-            arrow.closeSubpath()
-            ctx.setFillColor(needleColor.cgColor)
-            ctx.addPath(arrow)
-            ctx.fillPath()
-        }
-
-        // 中心轴 hub（环 + 实心点 + 高光）
-        let hubR = radius * 0.055 * st.dotSize
-        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.5).cgColor)
-        ctx.setLineWidth(hubR * 0.4)
-        ctx.strokeEllipse(in: CGRect(x: cx - hubR*1.3, y: cy - hubR*1.3,
-                                     width: hubR*2.6, height: hubR*2.6))
-        ctx.setFillColor(needleColor.cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - hubR, y: cy - hubR,
-                                   width: hubR*2, height: hubR*2))
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.75).cgColor)
-        let hiR = hubR * 0.4
-        ctx.fillEllipse(in: CGRect(x: cx - hiR - hubR*0.15,
-                                   y: cy - hiR - hubR*0.15,
-                                   width: hiR*2, height: hiR*2))
     }
 
     // MARK: - 圆形速度仪表（270° 弧，gap 在底部）
@@ -214,53 +373,44 @@ class HUDRenderer {
         let strokeW = CGFloat(r * st.strokeWidthRatio)
         let ratio = min(frame.speed, st.maxSpeed) / st.maxSpeed
 
-        // 270° 弧：从左下顺时针经顶部到右下；y-down 系，clockwise:false 视觉为顺时针
-        let startAngle: CGFloat = .pi * 0.75    // 135°（左下）
-        let endAngle: CGFloat   = .pi * 0.25    // 45°（右下）
-        let arcLength = CGFloat.pi * 1.5 * CGFloat(r)
-
-        func arcPath() -> CGPath {
-            let p = CGMutablePath()
-            p.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(r),
-                     startAngle: startAngle, endAngle: endAngle,
-                     clockwise: false)
-            return p
-        }
+        // Core Graphics 是 y-up 坐标：从左下(225°)顺时针经过顶部到右下(-45°)，
+        // 因而 90° 缺口稳定地位于仪表底部。
+        let startAngle: CGFloat = .pi * 1.25
 
         // 1. 轨道
         ctx.saveGState()
         ctx.setStrokeColor(st.trackColor.withAlphaComponent(0.15).cgColor)
         ctx.setLineWidth(strokeW)
         ctx.setLineCap(.round)
-        ctx.addPath(arcPath())
+        ctx.addPath(speedArcPath)
         ctx.strokePath()
         ctx.restoreGState()
 
-        // 2. 速度弧（用 dash 控制百分比，gradient 渐变填色）
+        // 2. 速度弧：直接构造当前比例的连续路径。不要使用 line-dash 裁剪，
+        // 否则跨越角度边界时 Core Graphics 可能把圆弧拆成两个孤立色块。
         if ratio > 0 {
+            let progressPath = CGMutablePath()
+            let endAngle = startAngle - .pi * 1.5 * CGFloat(ratio)
+            progressPath.addArc(
+                center: CGPoint(x: cx, y: cy),
+                radius: CGFloat(r),
+                startAngle: startAngle,
+                endAngle: endAngle,
+                clockwise: true
+            )
+
             ctx.saveGState()
             ctx.setLineWidth(strokeW)
             ctx.setLineCap(.round)
-            ctx.setLineDash(phase: 0,
-                            lengths: [arcLength * CGFloat(ratio),
-                                      arcLength * 2])
-            ctx.addPath(arcPath())
+            ctx.addPath(progressPath)
             ctx.replacePathWithStrokedPath()
             ctx.clip()
-            ctx.setLineDash(phase: 0, lengths: [])
 
-            let colors = [
-                st.arcColor.withAlphaComponent(0.35).cgColor,
-                st.arcColor.withAlphaComponent(0.85).cgColor,
-                st.arcColor.cgColor
-            ] as CFArray
-            let locs: [CGFloat] = [0.0, 0.55, 1.0]
-            if let g = CGGradient(colorsSpace: Self.rgbSpace,
-                                  colors: colors, locations: locs) {
+            if let g = speedGradient {
                 ctx.drawLinearGradient(g,
-                    start: CGPoint(x: cx - r * 0.7, y: cy + r * 0.7),
-                    end:   CGPoint(x: cx + r * 0.7, y: cy + r * 0.7),
-                    options: [])
+                    start: CGPoint(x: cx - r, y: cy),
+                    end:   CGPoint(x: cx + r, y: cy),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
             }
             ctx.restoreGState()
         }
@@ -270,7 +420,7 @@ class HUDRenderer {
         ctx.setLineCap(.butt)
         for i in 0...4 {
             let frac = CGFloat(i) / 4.0
-            let angle = startAngle + .pi * 1.5 * frac
+            let angle = startAngle - .pi * 1.5 * frac
             let isMajor = (i == 0 || i == 4 || i == 2)
             let outR = Double(r) + Double(strokeW) * (isMajor ? 0.95 : 0.8)
             let inR  = Double(r) + Double(strokeW) * 0.55
@@ -284,35 +434,20 @@ class HUDRenderer {
         ctx.restoreGState()
 
         // 4. 中央大数字
-        let numFont = NSFont.monospacedDigitSystemFont(
-            ofSize: CGFloat(r * 0.7), weight: .bold)
-        let numAttrs: [NSAttributedString.Key: Any] = [
-            .font: numFont, .foregroundColor: st.numberColor]
-        let numLine = CTLineCreateWithAttributedString(
-            NSAttributedString(string: String(format: "%.0f", frame.speed),
-                               attributes: numAttrs))
-        let numBounds = CTLineGetBoundsWithOptions(numLine, .useOpticalBounds)
+        let numRun = cachedText(String(format: "%.0f", frame.speed),
+                                font: speedNumberFont,
+                                color: st.numberColor,
+                                cache: speedNumberRuns)
         ctx.saveGState(); ctx.textMatrix = .identity
-        ctx.translateBy(x: CGFloat(cx) - numBounds.width / 2,
-                        y: CGFloat(cy) - numBounds.height * 0.25)
-        CTLineDraw(numLine, ctx); ctx.restoreGState()
+        ctx.translateBy(x: CGFloat(cx) - numRun.bounds.width / 2,
+                        y: CGFloat(cy) - numRun.bounds.height * 0.25)
+        CTLineDraw(numRun.line, ctx); ctx.restoreGState()
 
         // 5. 单位标签（数字下方）
-        let unitFont = NSFont.monospacedSystemFont(
-            ofSize: CGFloat(r * 0.16), weight: .semibold)
-        let unitStr = NSMutableAttributedString(
-            string: "KM/H",
-            attributes: [
-                .font: unitFont,
-                .foregroundColor: st.unitColor.withAlphaComponent(0.65),
-                .kern: CGFloat(r * 0.025)
-            ])
-        let unitLine = CTLineCreateWithAttributedString(unitStr)
-        let unitBounds = CTLineGetBoundsWithOptions(unitLine, .useOpticalBounds)
         ctx.saveGState(); ctx.textMatrix = .identity
-        ctx.translateBy(x: CGFloat(cx) - unitBounds.width / 2,
+        ctx.translateBy(x: CGFloat(cx) - speedUnitRun.bounds.width / 2,
                         y: CGFloat(cy) - r * 0.55)
-        CTLineDraw(unitLine, ctx); ctx.restoreGState()
+        CTLineDraw(speedUnitRun.line, ctx); ctx.restoreGState()
     }
 
     // MARK: - 双向加速度条（两条横向 bar，端点标签 + 当前数值）
@@ -328,30 +463,17 @@ class HUDRenderer {
         let lonG = max(-st.maxG, min(st.maxG, frame.longitudinalG))
         let latG = max(-st.maxG, min(st.maxG, frame.lateralG))
 
-        let labelFont = NSFont.monospacedSystemFont(
-            ofSize: CGFloat(barH * 0.75), weight: .semibold)
-        let valFont = NSFont.monospacedDigitSystemFont(
-            ofSize: CGFloat(barH * 0.75), weight: .semibold)
-        let labelColor = NSColor.white.withAlphaComponent(0.85)
-
-        func textWidth(_ s: String, font: NSFont) -> CGFloat {
-            let line = CTLineCreateWithAttributedString(
-                NSAttributedString(string: s, attributes: [.font: font]))
-            return CTLineGetBoundsWithOptions(line, .useOpticalBounds).width
-        }
-
-        func drawText(_ s: String, font: NSFont, color: NSColor,
+        func drawText(_ run: TextRun,
                       x: CGFloat, centerY: CGFloat) {
-            let line = CTLineCreateWithAttributedString(NSAttributedString(
-                string: s, attributes: [.font: font, .foregroundColor: color]))
-            let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
             ctx.saveGState(); ctx.textMatrix = .identity
-            ctx.translateBy(x: x, y: centerY - bounds.height * 0.35)
-            CTLineDraw(line, ctx); ctx.restoreGState()
+            ctx.translateBy(x: x, y: centerY - run.bounds.height * 0.35)
+            CTLineDraw(run.line, ctx); ctx.restoreGState()
         }
 
         func drawRow(value: Double, y: Double, color: NSColor,
-                     leftLabel: String, rightLabel: String) {
+                     leftLabel: String, rightLabel: String,
+                     valueCache: NSCache<NSString, TextRun>) {
+            let displayValue = abs(value) < 0.005 ? 0 : value
             // 轨道
             let trackRect = CGRect(x: cx - halfW, y: y - barH/2,
                                    width: halfW * 2, height: barH)
@@ -361,9 +483,9 @@ class HUDRenderer {
             ctx.fillPath()
 
             // 双向填充
-            let fillLen = halfW * (abs(value) / st.maxG)
+            let fillLen = halfW * (abs(displayValue) / st.maxG)
             if fillLen > 0 {
-                let fillRect = value >= 0
+                let fillRect = displayValue >= 0
                     ? CGRect(x: cx, y: y - barH/2, width: fillLen, height: barH)
                     : CGRect(x: cx - fillLen, y: y - barH/2, width: fillLen, height: barH)
                 ctx.setFillColor(color.cgColor)
@@ -380,69 +502,74 @@ class HUDRenderer {
 
             // 标签和数值横向铺开：左标签 [bar] 右标签 数值
             let pad: CGFloat = CGFloat(barH * 0.45)
-            let leftW = textWidth(leftLabel, font: labelFont)
-            let rightW = textWidth(rightLabel, font: labelFont)
-            drawText(leftLabel, font: labelFont, color: labelColor,
-                     x: CGFloat(cx - halfW) - pad - leftW,
+            guard let leftRun = accelLabelRuns[leftLabel],
+                  let rightRun = accelLabelRuns[rightLabel] else { return }
+            drawText(leftRun,
+                     x: CGFloat(cx - halfW) - pad - leftRun.bounds.width,
                      centerY: CGFloat(y))
-            drawText(rightLabel, font: labelFont, color: labelColor,
-                     x: CGFloat(cx + halfW) + pad,
+            drawText(rightRun, x: CGFloat(cx + halfW) + pad,
                      centerY: CGFloat(y))
-            let sign = value >= 0 ? "+" : "−"
-            let valStr = String(format: "\(sign)%.2fg", abs(value))
-            drawText(valStr, font: valFont, color: color,
-                     x: CGFloat(cx + halfW) + pad + rightW + pad * 1.2,
+            let sign = displayValue >= 0 ? "+" : "−"
+            let valStr = String(format: "\(sign)%.2fg", abs(displayValue))
+            let valueRun = cachedText(valStr, font: accelValueFont,
+                                      color: color, cache: valueCache)
+            drawText(valueRun,
+                     x: CGFloat(cx + halfW) + pad + rightRun.bounds.width + pad * 1.2,
                      centerY: CGFloat(y))
         }
 
         // 纵向（forward/back）放上层；横向（left/right）放下层
         drawRow(value: lonG, y: cy + gap/2,
                 color: st.longitudinalColor,
-                leftLabel: "刹", rightLabel: "加")
+                leftLabel: "刹", rightLabel: "加",
+                valueCache: longitudinalValueRuns)
         drawRow(value: latG, y: cy - gap/2,
                 color: st.lateralColor,
-                leftLabel: "左", rightLabel: "右")
+                leftLabel: "左", rightLabel: "右",
+                valueCache: lateralValueRuns)
     }
 
     // MARK: - G值数字标签
 
     private func drawGLabel(ctx: CGContext, frame: TripFrame,
                              cx: Double, cy: Double, st: GLabelStyle) {
-        let font = NSFont.monospacedDigitSystemFont(
-            ofSize: CGFloat(Double(height) * 0.065 * st.fontSize), weight: .bold)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: st.color.withAlphaComponent(st.alpha)]
-        let line = CTLineCreateWithAttributedString(
-            NSAttributedString(string: String(format: "%.2f g", frame.gForce),
-                               attributes: attrs))
-        let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+        let run = cachedText(String(format: "%.2f g", frame.gForce),
+                             font: gLabelFont,
+                             color: st.color.withAlphaComponent(st.alpha),
+                             cache: gLabelRuns)
         ctx.saveGState(); ctx.textMatrix = .identity
-        ctx.translateBy(x: CGFloat(cx) - bounds.width/2,
-                        y: CGFloat(cy) - bounds.height/2)
-        CTLineDraw(line, ctx); ctx.restoreGState()
+        ctx.translateBy(x: CGFloat(cx) - run.bounds.width/2,
+                        y: CGFloat(cy) - run.bounds.height/2)
+        CTLineDraw(run.line, ctx); ctx.restoreGState()
     }
 
     // MARK: - 时间标签
 
     private func drawTimer(ctx: CGContext, frame: TripFrame,
+                            recordingStartSeconds: Double?,
                             cx: Double, cy: Double, st: TimerStyle) {
         let total = Int(frame.relativeTime)
         let h = total / 3600
         let m = (total % 3600) / 60
         let s = total % 60
-        let timeStr = String(format: "%02d:%02d:%02d", h, m, s)
+        let elapsedStr = String(format: "%02d:%02d:%02d", h, m, s)
+        let timeStr: String
+        if st.displayMode == .recording,
+           let recordingStartSeconds {
+            timeStr = RecordingTimeFormatter.string(
+                startSeconds: recordingStartSeconds,
+                elapsed: frame.relativeTime)
+        } else {
+            timeStr = elapsedStr
+        }
 
-        let font = NSFont.monospacedDigitSystemFont(
-            ofSize: CGFloat(Double(height) * 0.04 * st.fontSize), weight: .semibold)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: st.color.withAlphaComponent(st.alpha)]
-        let line = CTLineCreateWithAttributedString(
-            NSAttributedString(string: timeStr, attributes: attrs))
-        let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+        let run = cachedText(timeStr, font: timerFont,
+                             color: st.color.withAlphaComponent(st.alpha),
+                             cache: timerRuns)
         ctx.saveGState(); ctx.textMatrix = .identity
-        ctx.translateBy(x: CGFloat(cx) - bounds.width/2,
-                        y: CGFloat(cy) - bounds.height/2)
-        CTLineDraw(line, ctx); ctx.restoreGState()
+        ctx.translateBy(x: CGFloat(cx) - run.bounds.width/2,
+                        y: CGFloat(cy) - run.bounds.height/2)
+        CTLineDraw(run.line, ctx); ctx.restoreGState()
     }
 
     // MARK: - 加速度趋势图
@@ -498,7 +625,7 @@ class HUDRenderer {
         ctx.setStrokeColor(st.lateralColor.withAlphaComponent(0.9).cgColor)
         ctx.setLineWidth(CGFloat(st.lineWidth))
         ctx.setLineJoin(.round); ctx.setLineCap(.round)
-        var latPath = CGMutablePath()
+        let latPath = CGMutablePath()
         for (i, f) in historyFrames.enumerated() {
             let p = CGPoint(x: xPos(f.relativeTime), y: yPos(f.lateralG))
             if i == 0 { latPath.move(to: p) } else { latPath.addLine(to: p) }
@@ -506,7 +633,7 @@ class HUDRenderer {
         ctx.addPath(latPath); ctx.strokePath()
 
         ctx.setStrokeColor(st.longitudinalColor.withAlphaComponent(0.9).cgColor)
-        var lonPath = CGMutablePath()
+        let lonPath = CGMutablePath()
         for (i, f) in historyFrames.enumerated() {
             let p = CGPoint(x: xPos(f.relativeTime), y: yPos(f.longitudinalG))
             if i == 0 { lonPath.move(to: p) } else { lonPath.addLine(to: p) }
@@ -514,20 +641,14 @@ class HUDRenderer {
         ctx.addPath(lonPath); ctx.strokePath()
         ctx.restoreGState()
 
-        let labelFont = NSFont.systemFont(ofSize: CGFloat(h * 0.13), weight: .medium)
-        func drawLabel(_ text: String, color: NSColor, x: Double, y: Double) {
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: labelFont,
-                .foregroundColor: color.withAlphaComponent(0.85)]
-            let line = CTLineCreateWithAttributedString(
-                NSAttributedString(string: text, attributes: attrs))
+        func drawLabel(_ run: TextRun, x: Double, y: Double) {
             ctx.saveGState(); ctx.textMatrix = .identity
             ctx.translateBy(x: CGFloat(x), y: CGFloat(y))
-            CTLineDraw(line, ctx); ctx.restoreGState()
+            CTLineDraw(run.line, ctx); ctx.restoreGState()
         }
         let labelY = cy - h/2 + h * 0.08
-        drawLabel("横向G", color: st.lateralColor, x: cx-w/2+12, y: labelY)
-        drawLabel("纵向G", color: st.longitudinalColor, x: cx-w/2+12+w*0.2, y: labelY)
+        drawLabel(graphLabelRuns[0], x: cx-w/2+12, y: labelY)
+        drawLabel(graphLabelRuns[1], x: cx-w/2+12+w*0.2, y: labelY)
     }
 
     // MARK: - 导出视频
@@ -537,16 +658,17 @@ class HUDRenderer {
                      progress: @escaping (Double) -> Void,
                      completion: @escaping (Bool, Bool) -> Void) {
 
-        isCancelled = false
+        resetCancellation()
         try? FileManager.default.removeItem(at: outputURL)
 
-        guard !frames.isEmpty,
+        guard width > 0, height > 0, fps > 0, speedMultiplier > 0,
+              !frames.isEmpty,
               let writer = try? AVAssetWriter(outputURL: outputURL, fileType: .mov) else {
             completion(false, false); return
         }
 
         let settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevcWithAlpha,
+            AVVideoCodecKey: codec.avCodecType,
             AVVideoWidthKey: width, AVVideoHeightKey: height
         ]
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
@@ -556,28 +678,50 @@ class HUDRenderer {
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
             ]
         )
+        guard writer.canAdd(input) else {
+            try? FileManager.default.removeItem(at: outputURL)
+            completion(false, false)
+            return
+        }
         writer.add(input)
-        guard writer.startWriting() else { completion(false, false); return }
+        guard writer.startWriting() else {
+            try? FileManager.default.removeItem(at: outputURL)
+            completion(false, false)
+            return
+        }
         writer.startSession(atSourceTime: .zero)
+        guard let pixelBufferPool = adaptor.pixelBufferPool else {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outputURL)
+            completion(false, false)
+            return
+        }
 
-        let startTs = trip.trajectory.first?.ts ?? 0
+        let recordingStartSeconds = RecordingTimeFormatter.startSeconds(
+            from: trip.metadata.start_time)
         let totalDuration = frames.last?.relativeTime ?? 0
         let totalOutputFrames = Int(totalDuration / speedMultiplier * Double(fps))
+        guard totalOutputFrames > 0 else {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outputURL)
+            completion(false, false)
+            return
+        }
         let timescale: CMTimeScale = 600
 
-        // 事件按时间排序，配合游标 O(1) 推进
-        let sortedEvents = trip.events.sorted { $0.timestamp < $1.timestamp }
         var frameIndex = 0
         var frameCursor = 0
-        var eventCursor = 0
 
         let queue = DispatchQueue(label: "hud.render", qos: .userInitiated)
         input.requestMediaDataWhenReady(on: queue) {
             while input.isReadyForMoreMediaData {
-                if self.isCancelled {
+                if self.shouldCancel() {
                     input.markAsFinished(); writer.cancelWriting()
                     try? FileManager.default.removeItem(at: outputURL)
                     DispatchQueue.main.async { completion(false, true) }
@@ -599,28 +743,38 @@ class HUDRenderer {
                 let frame: TripFrame
                 if frameCursor + 1 < frames.count {
                     let a = frames[frameCursor], b = frames[frameCursor + 1]
-                    frame = abs(a.relativeTime - tripTime) <= abs(b.relativeTime - tripTime) ? a : b
+                    frame = TripFrame.interpolated(from: a, to: b, at: tripTime)
                 } else {
                     frame = frames[frameCursor]
                 }
 
-                // 事件游标同步推进
-                while eventCursor < sortedEvents.count
-                    && (sortedEvents[eventCursor].timestamp - startTs) < tripTime - speedMultiplier {
-                    eventCursor += 1
-                }
+                let appended = autoreleasepool { () -> Bool in
+                    var buffer: CVPixelBuffer?
+                    guard CVPixelBufferPoolCreatePixelBuffer(
+                        kCFAllocatorDefault, pixelBufferPool, &buffer
+                    ) == kCVReturnSuccess,
+                    let buffer,
+                    self.renderFrame(
+                        frame: frame,
+                        allFrames: frames,
+                        recordingStartSeconds: recordingStartSeconds,
+                        into: buffer
+                    ) else { return false }
 
-                if let cgImage = self.renderFrame(frame: frame, allFrames: frames),
-                   let buffer = self.imageToPixelBuffer(cgImage) {
                     let ptsTime = CMTimeMake(
                         value: CMTimeValue(frameIndex) * CMTimeValue(timescale) / CMTimeValue(self.fps),
                         timescale: timescale)
-                    if !adaptor.append(buffer, withPresentationTime: ptsTime) {
-                        // 写入失败，记录但继续（避免单帧错误拖垮整个导出）
-                        if let err = writer.error {
-                            print("帧 \(frameIndex) 写入失败: \(err.localizedDescription)")
-                        }
+                    return adaptor.append(buffer, withPresentationTime: ptsTime)
+                }
+                guard appended else {
+                    if let err = writer.error {
+                        print("帧 \(frameIndex) 写入失败: \(err.localizedDescription)")
                     }
+                    input.markAsFinished()
+                    writer.cancelWriting()
+                    try? FileManager.default.removeItem(at: outputURL)
+                    DispatchQueue.main.async { completion(false, false) }
+                    return
                 }
                 if frameIndex % 30 == 0 {
                     DispatchQueue.main.async {
@@ -632,22 +786,4 @@ class HUDRenderer {
         }
     }
 
-    private func imageToPixelBuffer(_ image: CGImage) -> CVPixelBuffer? {
-        var buffer: CVPixelBuffer?
-        CVPixelBufferCreate(kCFAllocatorDefault, width, height,
-                            kCVPixelFormatType_32BGRA, nil, &buffer)
-        guard let buf = buffer else { return nil }
-        CVPixelBufferLockBaseAddress(buf, [])
-        guard let ctx = CGContext(
-            data: CVPixelBufferGetBaseAddress(buf),
-            width: width, height: height, bitsPerComponent: 8,
-            bytesPerRow: CVPixelBufferGetBytesPerRow(buf),
-            space: Self.rgbSpace,
-            bitmapInfo: Self.bitmapInfo.rawValue
-        ) else { CVPixelBufferUnlockBaseAddress(buf, []); return nil }
-        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        CVPixelBufferUnlockBaseAddress(buf, [])
-        return buf
-    }
 }

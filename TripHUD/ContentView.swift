@@ -29,6 +29,30 @@ struct ChartsView: View {
     // 缓存：仅在 frames 变化时重算
     @State private var sampled: [TripFrame] = []
 
+    var totalDuration: Double {
+        // The JSON trajectory is the source of truth.  Using the rounded metadata
+        // minutes (or the final generated frame) can make the chart appear to end
+        // on an artificial whole-minute boundary.
+        if let first = trip.trajectory.first?.ts,
+           let last = trip.trajectory.last?.ts,
+           last > first {
+            return last - first
+        }
+        return max(1, frames.last?.relativeTime ?? Double(trip.metadata.duration_min * 60))
+    }
+
+    var timeAxisValues: [Double] {
+        let targetStep = totalDuration / 8
+        let candidates: [Double] = [10, 15, 30, 60, 120, 300, 600, 900, 1_800, 3_600]
+        let step = candidates.first { $0 >= targetStep } ?? 3_600
+        var values = Array(stride(from: 0.0, through: totalDuration, by: step))
+        if let last = values.last, totalDuration - last < step * 0.35, values.count > 1 {
+            values.removeLast()
+        }
+        if values.last != totalDuration { values.append(totalDuration) }
+        return values
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
@@ -134,12 +158,18 @@ struct ChartsView: View {
             .padding(.horizontal, 16)
 
             content()
+                // Keep a little plot padding so the exact final timestamp label is
+                // visible instead of being clipped at the trailing chart edge.
+                .chartXScale(
+                    domain: 0...totalDuration,
+                    range: .plotDimension(startPadding: 2, endPadding: 34)
+                )
                 .chartXAxis {
-                    AxisMarks(values: .stride(by: 300)) { v in
+                    AxisMarks(values: timeAxisValues) { v in
                         AxisGridLine().foregroundStyle(Theme.stroke)
-                        AxisValueLabel {
+                        AxisValueLabel(collisionResolution: .disabled) {
                             if let t = v.as(Double.self) {
-                                Text("\(Int(t/60))m")
+                                Text(axisTimeLabel(t))
                                     .font(.system(size: 9, design: .monospaced))
                                     .foregroundStyle(Theme.textTertiary)
                             }
@@ -158,6 +188,14 @@ struct ChartsView: View {
         }
         .padding(.vertical, 14)
     }
+
+    func axisTimeLabel(_ seconds: Double) -> String {
+        let rounded = Int(seconds.rounded())
+        let minutes = rounded / 60
+        let remainder = rounded % 60
+        if remainder == 0 { return "\(minutes)m" }
+        return String(format: "%d:%02d", minutes, remainder)
+    }
 }
 
 // MARK: - Inspector 面板（折叠式）
@@ -167,6 +205,7 @@ struct InspectorPanel: View {
     @Binding var speedMultiplier: Double
     @Binding var exportResolution: Int
     @Binding var exportFPS: Int
+    @Binding var exportCodec: HUDVideoCodec
     @Binding var isExporting: Bool
     @Binding var exportProgress: Double
     @Binding var exportDone: Bool
@@ -236,11 +275,7 @@ struct InspectorPanel: View {
                     componentSection(id: "timer", title: "时间",
                                      icon: "clock",
                                      show: $localStyle.timer.show) {
-                        textControls(font: $localStyle.timer.fontSize,
-                                     alpha: $localStyle.timer.alpha,
-                                     color: $localStyle.timer.color,
-                                     px: $localStyle.timer.positionX,
-                                     py: $localStyle.timer.positionY)
+                        timerControls
                     }
                     componentSection(id: "accel_graph", title: "加速度趋势",
                                      icon: "waveform.path.ecg",
@@ -317,6 +352,14 @@ struct InspectorPanel: View {
             slider("大小", value: $localStyle.gMeter.scale, range: 0.4...2.0, format: "%.1f×")
             slider("光点", value: $localStyle.gMeter.dotSize, range: 0.3...3.0, format: "%.1f×")
             slider("满偏", value: $localStyle.gMeter.maxG, range: 0.5...3.0, format: "%.1fg")
+            toggleRow("G 数值", isOn: $localStyle.gMeter.showValue)
+            if localStyle.gMeter.showValue {
+                colorRow("数值色", color: Binding(
+                    get: { Color(localStyle.gMeter.valueColor) },
+                    set: { localStyle.gMeter.valueColor = NSColor($0); commitDebounced() }))
+                slider("数字", value: $localStyle.gMeter.valueSize,
+                       range: 0.5...2.0, format: "%.1f×")
+            }
             positionSliders(px: $localStyle.gMeter.positionX, py: $localStyle.gMeter.positionY)
             Divider().background(Theme.stroke).padding(.vertical, 2)
             toggleRow("舒适区", isOn: $localStyle.gMeter.showComfortZone)
@@ -356,6 +399,34 @@ struct InspectorPanel: View {
             slider("大小", value: $localStyle.accelBar.scale, range: 0.4...2.0, format: "%.1f×")
             slider("满偏", value: $localStyle.accelBar.maxG, range: 0.3...2.0, format: "%.1fg")
             positionSliders(px: $localStyle.accelBar.positionX, py: $localStyle.accelBar.positionY)
+        }
+    }
+
+    var timerControls: some View {
+        Group {
+            HStack(spacing: 4) {
+                Text("内容")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Button("已用") {
+                    localStyle.timer.displayMode = .elapsed
+                    commitNow()
+                }
+                .buttonStyle(SegmentButtonStyle(
+                    selected: localStyle.timer.displayMode == .elapsed))
+                Button("拍摄") {
+                    localStyle.timer.displayMode = .recording
+                    commitNow()
+                }
+                .buttonStyle(SegmentButtonStyle(
+                    selected: localStyle.timer.displayMode == .recording))
+            }
+            textControls(font: $localStyle.timer.fontSize,
+                         alpha: $localStyle.timer.alpha,
+                         color: $localStyle.timer.color,
+                         px: $localStyle.timer.positionX,
+                         py: $localStyle.timer.positionY)
         }
     }
 
@@ -429,6 +500,22 @@ struct InspectorPanel: View {
                         Button(titles[i]) { exportFPS = i }
                             .buttonStyle(SegmentButtonStyle(selected: exportFPS == i))
                     }
+                }
+            }
+
+            // 编码格式
+            VStack(alignment: .leading, spacing: 4) {
+                Text("编码")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .tracking(1.5)
+                    .foregroundStyle(Theme.textTertiary)
+                HStack(spacing: 4) {
+                    Button("HEVC · 小文件") { exportCodec = .hevcWithAlpha }
+                        .buttonStyle(SegmentButtonStyle(
+                            selected: exportCodec == .hevcWithAlpha))
+                    Button("ProRes · 快速") { exportCodec = .proRes4444 }
+                        .buttonStyle(SegmentButtonStyle(
+                            selected: exportCodec == .proRes4444))
                 }
             }
 
@@ -595,6 +682,7 @@ struct ContentView: View {
     @State private var speedMultiplier: Double = 1.0
     @State private var exportResolution: Int = 2   // 0=540p 1=720p 2=1080p 3=4K
     @State private var exportFPS: Int = 1           // 0=25 1=30 2=50 3=60
+    @State private var exportCodec: HUDVideoCodec = .hevcWithAlpha
     @State private var hudStyle: HUDStyle = .default
     @State private var isDragOver = false
     @State private var currentRenderer: HUDRenderer? = nil
@@ -610,6 +698,16 @@ struct ContentView: View {
         return model.nearestFrame(at: t)
     }
 
+    func durationLabel(for trip: TripJSON) -> String {
+        guard let first = trip.trajectory.first?.ts,
+              let last = trip.trajectory.last?.ts,
+              last > first else {
+            return "\(trip.metadata.duration_min)m"
+        }
+        let seconds = Int((last - first).rounded())
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             mainArea
@@ -619,6 +717,7 @@ struct ContentView: View {
                 speedMultiplier: $speedMultiplier,
                 exportResolution: $exportResolution,
                 exportFPS: $exportFPS,
+                exportCodec: $exportCodec,
                 isExporting: $isExporting,
                 exportProgress: $exportProgress,
                 exportDone: $exportDone,
@@ -628,10 +727,9 @@ struct ContentView: View {
             )
             .frame(width: 260)
         }
-        .frame(minWidth: 960, minHeight: 720)
+        .frame(minWidth: 1_200, minHeight: 750)
         .background(Color.black)
         .preferredColorScheme(.dark)
-        .onAppear { model.loadFromBundle() }
         .onDrop(of: [UTType.json], isTargeted: $isDragOver) { providers in
             providers.first?.loadItem(forTypeIdentifier: UTType.json.identifier) { item, _ in
                 if let url = item as? URL {
@@ -694,7 +792,7 @@ struct ContentView: View {
 
             if let trip = model.trip {
                 statChip("DIST", value: trip.metadata.distance_km, unit: "km")
-                statChip("TIME", value: "\(trip.metadata.duration_min)", unit: "min")
+                statChip("TIME", value: durationLabel(for: trip), unit: "")
                 statChip("AVG", value: trip.metadata.avg_speed_kmh, unit: "km/h")
                 let bumps = trip.events.filter { $0.type == "bump" }.count
                 let wobbles = trip.events.filter { $0.type == "wobble" }.count
@@ -714,6 +812,18 @@ struct ContentView: View {
             if let t = selectedTime, let f = currentFrame {
                 liveReadout(time: t, frame: f)
             }
+
+            Button(action: pickFile) {
+                Label("导入 JSON", systemImage: "doc.badge.plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.black)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Theme.accent))
+            }
+            .buttonStyle(.plain)
+            .help("选择 Trip_*.json 行程数据")
+            .padding(.leading, 12)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -853,7 +963,8 @@ struct ContentView: View {
 
         isExporting = true; exportDone = false; exportProgress = 0
 
-        let renderer = HUDRenderer(width: w, height: h, fps: f, style: hudStyle)
+        let renderer = HUDRenderer(width: w, height: h, fps: f,
+                                   style: hudStyle, codec: exportCodec)
         currentRenderer = renderer
         renderer.exportVideo(
             frames: model.frames, trip: trip, outputURL: outputURL,

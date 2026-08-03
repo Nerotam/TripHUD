@@ -25,8 +25,9 @@
 ```
 Trip_*.json
   ↓  JSON 解析（后台线程，不卡 UI）
-  ↓  静止段中位数估算重力向量，从 IMU 扣除
-  ↓  Catmull-Rom 插值到 60fps
+  ↓  分段静止校准，动态扣除设备姿态与零偏
+  ↓  去重、低通并统一重采样到 30fps
+  ↓  GPS 速度导数确定纵向“刹 / 加”方向
   ↓  HUD 渲染（CGContext）
   ↓  AVAssetWriter（HEVC with Alpha）
 TripHUD.mov
@@ -64,7 +65,7 @@ xattr -dr com.apple.quarantine /Applications/TripHUD.app
 |---|---|
 | `trip_id` | 行程 ID |
 | `metadata.distance_km` / `duration_min` / `avg_speed_kmh` / `event_count` | 行程汇总 |
-| `trajectory[]` | 时间戳 + GPS 速度 + 三轴加速度（约 1 Hz） |
+| `trajectory[]` | 时间戳 + GPS 速度 + 三轴加速度（采样率随版本而异） |
 | `events[]` | 颠簸 / 晃动事件，含位置与类型 |
 
 具体 schema 见 [`TripHUD/TripDataModel.swift`](TripHUD/TripDataModel.swift)。

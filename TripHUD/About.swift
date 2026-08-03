@@ -39,7 +39,7 @@ struct AboutView: View {
                     Text("核心特征")
                         .font(.headline)
                         .padding(.top, 5)
-                    Text("• 五大硬核 HUD 组件自定义\n• 静态零偏校准与重力剥离\n• 30fps Catmull-Rom 数据插值") // [cite: 10, 27, 44]
+                    Text("• 五大硬核 HUD 组件自定义\n• 静态零偏与车辆轴向自动校准\n• 30fps 重采样与传感器平滑")
                 }
                 .font(.body)
             }

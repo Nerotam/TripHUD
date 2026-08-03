@@ -9,7 +9,12 @@ struct HUDPreviewView: View {
 
     var currentFrame: TripFrame? {
         guard let t = selectedTime else { return frames.first }
-        return Self.nearestFrame(in: frames, at: t)
+        return Self.interpolatedFrame(in: frames, at: t)
+    }
+
+    var recordingStartSeconds: Double? {
+        guard let startTime = trip?.metadata.start_time else { return nil }
+        return RecordingTimeFormatter.startSeconds(from: startTime)
     }
 
     static func nearestFrame(in frames: [TripFrame], at time: Double) -> TripFrame? {
@@ -25,49 +30,79 @@ struct HUDPreviewView: View {
         return abs(prev.relativeTime - time) <= abs(next.relativeTime - time) ? prev : next
     }
 
-    var currentEvent: String? {
-        guard let t = selectedTime, let trip = trip else { return nil }
-        let startTs = trip.trajectory.first?.ts ?? 0
-        return trip.events.first { abs(($0.timestamp - startTs) - t) < 2 }
-            .map { $0.type == "bump" ? "颠簸" : "晃动" }
+    static func interpolatedFrame(in frames: [TripFrame], at time: Double) -> TripFrame? {
+        guard !frames.isEmpty else { return nil }
+        var lo = 0, hi = frames.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if frames[mid].relativeTime < time { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return frames[0] }
+        if lo == frames.count { return frames.last }
+        return TripFrame.interpolated(from: frames[lo - 1], to: frames[lo], at: time)
     }
 
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let scale = w / 1920.0
 
             ZStack {
                 Rectangle().fill(Color.black)
                 GridBackground()
 
                 if let frame = currentFrame {
-                    HUDOverlayView(
+                    RendererBackedHUDPreview(
                         frame: frame,
                         allFrames: frames,
                         style: style,
-                        eventLabel: currentEvent,
+                        recordingStartSeconds: recordingStartSeconds,
                         canvasW: w,
-                        canvasH: h,
-                        scale: scale
+                        canvasH: h
                     )
-                }
-
-                if let t = selectedTime {
-                    VStack {
-                        Spacer()
-                        Text(String(format: "%.0f:%02.0f",
-                                    t/60, t.truncatingRemainder(dividingBy: 60)))
-                            .font(.system(size: max(8, 18 * scale), design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.4))
-                            .padding(.bottom, max(4, 16 * scale))
-                    }
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .aspectRatio(16.0/9.0, contentMode: .fit)
+    }
+}
+
+/// 预览直接使用导出渲染器，避免 SwiftUI Canvas 与 CoreGraphics 两套实现产生差异。
+struct RendererBackedHUDPreview: View {
+    let frame: TripFrame
+    let allFrames: [TripFrame]
+    let style: HUDStyle
+    let recordingStartSeconds: Double?
+    let canvasW: Double
+    let canvasH: Double
+
+    var renderedImage: CGImage? {
+        guard canvasW > 1, canvasH > 1 else { return nil }
+        let backingScale = NSScreen.main?.backingScaleFactor ?? 2
+        let pixelWidth = min(1_920, max(960, Int(canvasW * backingScale)))
+        let pixelHeight = max(540, Int(Double(pixelWidth) * canvasH / canvasW))
+        return HUDRenderer(
+            width: pixelWidth,
+            height: pixelHeight,
+            fps: 30,
+            style: style
+        ).renderFrame(
+            frame: frame,
+            allFrames: allFrames,
+            recordingStartSeconds: recordingStartSeconds
+        )
+    }
+
+    var body: some View {
+        Group {
+            if let renderedImage {
+                Image(decorative: renderedImage, scale: 1, orientation: .up)
+                    .resizable()
+                    .interpolation(.high)
+            }
+        }
+        .frame(width: canvasW, height: canvasH)
     }
 }
 
@@ -97,6 +132,7 @@ struct HUDOverlayView: View {
     let frame: TripFrame
     let allFrames: [TripFrame]
     let style: HUDStyle
+    let recordingStartSeconds: Double?
     let eventLabel: String?
     let canvasW: Double
     let canvasH: Double
@@ -141,6 +177,7 @@ struct HUDOverlayView: View {
             if style.timer.show {
                 TimerPreview(
                     frame: frame, style: style.timer,
+                    recordingStartSeconds: recordingStartSeconds,
                     cx: style.timer.positionX * canvasW,
                     cy: style.timer.positionY * canvasH,
                     containerH: canvasH
@@ -161,7 +198,7 @@ struct HUDOverlayView: View {
     }
 }
 
-// MARK: - G 雷达盘（瞄准镜风格）
+// MARK: - G 雷达盘（同心圆 + 发光光点）
 
 struct GMeterPreview: View {
     let frame: TripFrame
@@ -169,117 +206,73 @@ struct GMeterPreview: View {
     let cx, cy, radius: Double
 
     var body: some View {
-        Canvas { ctx, _ in
-            let inComfort = style.showComfortZone && frame.gForce <= style.comfortZoneG
+        ZStack {
+            Canvas { ctx, _ in
+                let ringColor = Color(style.ringColor)
+                let innerLineWidth = max(1.25, radius * 0.012)
 
-            // 1. 舒适区
-            if style.showComfortZone {
-                let cr = radius * (style.comfortZoneG / style.maxG)
+                // 完整十字坐标线
+                var crosshair = Path()
+                crosshair.move(to: CGPoint(x: cx - radius, y: cy))
+                crosshair.addLine(to: CGPoint(x: cx + radius, y: cy))
+                crosshair.move(to: CGPoint(x: cx, y: cy - radius))
+                crosshair.addLine(to: CGPoint(x: cx, y: cy + radius))
+                ctx.stroke(crosshair,
+                           with: .color(ringColor.opacity(style.ringAlpha * 0.55)),
+                           lineWidth: innerLineWidth)
+
+                // 外环最亮，两层内环逐级变淡
+                let rings: [(Double, Double, Double)] = [
+                    (1.0, 1.0, 1.65),
+                    (2.0 / 3.0, 0.60, 1.0),
+                    (1.0 / 3.0, 0.42, 1.0)
+                ]
+                for (ratio, alpha, widthScale) in rings {
+                    let r = radius * ratio
+                    ctx.stroke(
+                        Path(ellipseIn: CGRect(x: cx-r, y: cy-r,
+                                               width: r*2, height: r*2)),
+                        with: .color(ringColor.opacity(style.ringAlpha * alpha)),
+                        lineWidth: innerLineWidth * widthScale)
+                }
+
+                // G 光点：绿色柔光 + 绿色边缘 + 白色核心
+                let lateral = max(-style.maxG, min(style.maxG, frame.lateralG))
+                let longitudinal = max(-style.maxG, min(style.maxG, frame.longitudinalG))
+                let dotX = cx + (lateral / style.maxG) * radius * 0.92
+                let dotY = cy - (longitudinal / style.maxG) * radius * 0.92
+                let inComfort = style.showComfortZone && frame.gForce <= style.comfortZoneG
+                let dotColor = Color(inComfort ? style.comfortZoneColor : style.dotColor)
+                let dotRadius = radius * 0.09 * style.dotSize
+                let haloRadius = dotRadius * 1.9
+                let halo = Gradient(stops: [
+                    .init(color: dotColor.opacity(0.38), location: 0),
+                    .init(color: dotColor.opacity(0.10), location: 0.48),
+                    .init(color: dotColor.opacity(0), location: 1)
+                ])
                 ctx.fill(
-                    Path(ellipseIn: CGRect(x: cx-cr, y: cy-cr, width: cr*2, height: cr*2)),
-                    with: .color(Color(style.comfortZoneColor).opacity(
-                        inComfort ? style.comfortZoneAlpha : style.comfortZoneAlpha * 0.3))
-                )
-                ctx.stroke(
-                    Path(ellipseIn: CGRect(x: cx-cr, y: cy-cr, width: cr*2, height: cr*2)),
-                    with: .color(Color(style.comfortZoneColor).opacity(inComfort ? 0.55 : 0.2)),
-                    lineWidth: 1
-                )
+                    Path(ellipseIn: CGRect(x: dotX-haloRadius, y: dotY-haloRadius,
+                                           width: haloRadius*2, height: haloRadius*2)),
+                    with: .radialGradient(halo, center: CGPoint(x: dotX, y: dotY),
+                                          startRadius: 0, endRadius: haloRadius))
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: dotX-dotRadius, y: dotY-dotRadius,
+                                           width: dotRadius*2, height: dotRadius*2)),
+                    with: .color(dotColor))
+                let coreRadius = dotRadius * 0.68
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: dotX-coreRadius, y: dotY-coreRadius,
+                                           width: coreRadius*2, height: coreRadius*2)),
+                    with: .color(.white))
             }
 
-            // 2. 外环
-            ctx.stroke(
-                Path(ellipseIn: CGRect(x: cx-radius, y: cy-radius,
-                                       width: radius*2, height: radius*2)),
-                with: .color(Color(style.ringColor).opacity(style.ringAlpha)),
-                lineWidth: 1.5
-            )
-
-            // 3. 4 方向边缘刻度（去掉穿心十字给 needle 让位）
-            let tickInset = radius * 0.88
-            let tickOuter = radius * 1.0
-            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                var tick = Path()
-                tick.move(to: CGPoint(x: cx + dx * tickInset, y: cy + dy * tickInset))
-                tick.addLine(to: CGPoint(x: cx + dx * tickOuter, y: cy + dy * tickOuter))
-                ctx.stroke(tick,
-                           with: .color(Color(style.ringColor).opacity(style.ringAlpha * 0.85)),
-                           lineWidth: 2)
+            if style.showValue {
+                Text(String(format: "%.2f g", frame.gForce))
+                    .font(.system(size: radius * 0.27 * style.valueSize,
+                                  weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color(style.valueColor))
+                    .position(x: cx, y: cy + radius * 1.68)
             }
-            // 对角短刻度
-            let diagR = 0.7071
-            for (dx, dy) in [(diagR, diagR), (-diagR, diagR), (diagR, -diagR), (-diagR, -diagR)] {
-                var tick = Path()
-                tick.move(to: CGPoint(x: cx + dx * radius * 0.92, y: cy + dy * radius * 0.92))
-                tick.addLine(to: CGPoint(x: cx + dx * radius * 1.0, y: cy + dy * radius * 1.0))
-                ctx.stroke(tick,
-                           with: .color(Color(style.ringColor).opacity(style.ringAlpha * 0.35)),
-                           lineWidth: 1)
-            }
-
-            // 4. G 向量指针
-            let clampLat = max(-style.maxG, min(style.maxG, frame.lateralG))
-            let clampLon = max(-style.maxG, min(style.maxG, frame.longitudinalG))
-            let tipX = cx + (clampLat / style.maxG) * radius * 0.92
-            let tipY = cy - (clampLon / style.maxG) * radius * 0.92
-            let needleColor = inComfort
-                ? Color(style.comfortZoneColor) : Color(style.dotColor)
-            let needleWidth = radius * 0.035 * style.dotSize
-            let dx = tipX - cx, dy = tipY - cy
-            let length = sqrt(dx*dx + dy*dy)
-
-            // 针身柔晕
-            var halo = Path()
-            halo.move(to: CGPoint(x: cx, y: cy))
-            halo.addLine(to: CGPoint(x: tipX, y: tipY))
-            ctx.stroke(halo,
-                       with: .color(needleColor.opacity(0.2)),
-                       style: StrokeStyle(lineWidth: needleWidth * 2.8, lineCap: .round))
-
-            // 针身实线
-            var stem = Path()
-            stem.move(to: CGPoint(x: cx, y: cy))
-            stem.addLine(to: CGPoint(x: tipX, y: tipY))
-            ctx.stroke(stem,
-                       with: .color(needleColor),
-                       style: StrokeStyle(lineWidth: needleWidth, lineCap: .round))
-
-            // 箭头
-            if length > radius * 0.08 {
-                let ux = dx / length, uy = dy / length
-                let px = -uy, py = ux
-                let tipSize = radius * 0.085 * style.dotSize
-                let halfW = tipSize * 0.55
-                let baseX = tipX - ux * tipSize
-                let baseY = tipY - uy * tipSize
-                var arrow = Path()
-                arrow.move(to: CGPoint(x: tipX, y: tipY))
-                arrow.addLine(to: CGPoint(x: baseX + px * halfW, y: baseY + py * halfW))
-                arrow.addLine(to: CGPoint(x: baseX - px * halfW, y: baseY - py * halfW))
-                arrow.closeSubpath()
-                ctx.fill(arrow, with: .color(needleColor))
-            }
-
-            // 中心 hub
-            let hubR = radius * 0.055 * style.dotSize
-            ctx.stroke(
-                Path(ellipseIn: CGRect(x: cx - hubR*1.3, y: cy - hubR*1.3,
-                                       width: hubR*2.6, height: hubR*2.6)),
-                with: .color(.black.opacity(0.5)),
-                lineWidth: hubR * 0.4
-            )
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: cx - hubR, y: cy - hubR,
-                                       width: hubR*2, height: hubR*2)),
-                with: .color(needleColor)
-            )
-            let hiR = hubR * 0.4
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: cx - hiR - hubR*0.15,
-                                       y: cy - hiR - hubR*0.15,
-                                       width: hiR*2, height: hiR*2)),
-                with: .color(.white.opacity(0.75))
-            )
         }
     }
 }
@@ -325,8 +318,8 @@ struct SpeedoPreview: View {
                 ctx.stroke(arcPath,
                            with: .linearGradient(
                                gradient,
-                               startPoint: CGPoint(x: cx - r * 0.7, y: cy + r * 0.7),
-                               endPoint:   CGPoint(x: cx + r * 0.7, y: cy + r * 0.7)),
+                               startPoint: CGPoint(x: cx - r, y: cy),
+                               endPoint:   CGPoint(x: cx + r, y: cy)),
                            style: StrokeStyle(lineWidth: strokeW, lineCap: .round))
             }
 
@@ -406,14 +399,15 @@ struct AccelBarPreview: View {
 
             func drawRow(value: Double, y: Double, color: Color,
                          leftLabel: String, rightLabel: String) {
+                let displayValue = abs(value) < 0.005 ? 0 : value
                 let trackRect = CGRect(x: cx - halfW, y: y - barH/2,
                                        width: halfW * 2, height: barH)
                 ctx.fill(Path(roundedRect: trackRect, cornerRadius: cornerR),
                          with: .color(Color(style.trackColor).opacity(style.trackAlpha)))
 
-                let fillLen = halfW * (abs(value) / style.maxG)
+                let fillLen = halfW * (abs(displayValue) / style.maxG)
                 if fillLen > 0 {
-                    let fillRect = value >= 0
+                    let fillRect = displayValue >= 0
                         ? CGRect(x: cx, y: y - barH/2, width: fillLen, height: barH)
                         : CGRect(x: cx - fillLen, y: y - barH/2,
                                  width: fillLen, height: barH)
@@ -438,8 +432,8 @@ struct AccelBarPreview: View {
 
                 let rLabel = resolved(rightLabel, font: labelFont, color: labelColor)
                 let rW = rLabel.measure(in: CGSize(width: 500, height: 100)).width
-                let sign = value >= 0 ? "+" : "−"
-                let valStr = String(format: "\(sign)%.2fg", abs(value))
+                let sign = displayValue >= 0 ? "+" : "−"
+                let valStr = String(format: "\(sign)%.2fg", abs(displayValue))
                 drawText(valStr, font: valFont, color: color,
                          leftX: CGFloat(cx + halfW) + pad + rW + pad * 1.2,
                          centerY: CGFloat(y))
@@ -477,9 +471,16 @@ struct GLabelPreview: View {
 struct TimerPreview: View {
     let frame: TripFrame
     let style: TimerStyle
+    let recordingStartSeconds: Double?
     let cx, cy, containerH: Double
 
     var timeString: String {
+        if style.displayMode == .recording,
+           let recordingStartSeconds {
+            return RecordingTimeFormatter.string(
+                startSeconds: recordingStartSeconds,
+                elapsed: frame.relativeTime)
+        }
         let total = Int(frame.relativeTime)
         let h = total / 3600
         let m = (total % 3600) / 60
